@@ -2,24 +2,22 @@
 //! Builds a search tree to find the best possible move according to the evaluation algorithm
 //! Uses negamax convention, alpha-beta pruning, quiescence search, and various heuristics.
 
-mod ordering;
-
 use std::cmp::max;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use num_traits::real::Real;
 use crate::board::Board;
-use crate::evaluation::{compute_game_phase_factor, DRAW, Evaluator, MainEvaluator, PIECE_WORTH, PROMOTION_MATERIAL_DIFFERENCE, TABLEBASE_WIN_SCORE, TABLEBASE_LOSS_SCORE, POSITIVE_INFINITY_EPSILON_MARGIN, NEGATIVE_INFINITY_EPSILON_MARGIN, TABLEBASE_WIN_SCORE_EPSILON_MARGIN, TABLEBASE_LOSS_SCORE_EPSILON_MARGIN};
-use crate::move_generator::{MAX_MOVES_IN_POSITION, Move, MoveList};
-use crate::evaluation::{POSITIVE_INFINITY, NEGATIVE_INFINITY};
+use crate::evaluation::{compute_game_phase_factor, Evaluator, MainEvaluator, DRAW, PIECE_WORTH, POSITIVE_INFINITY_EPSILON_MARGIN, PROMOTION_MATERIAL_DIFFERENCE, TABLEBASE_LOSS_SCORE, TABLEBASE_LOSS_SCORE_EPSILON_MARGIN, TABLEBASE_WIN_SCORE, TABLEBASE_WIN_SCORE_EPSILON_MARGIN};
+use crate::move_generator::{Move, MoveList};
+use crate::evaluation::{NEGATIVE_INFINITY, POSITIVE_INFINITY};
 use crate::move_generator::Promotion::{BishopPromotion, KnightPromotion, NoPromotion, QueenPromotion, RookPromotion};
+use crate::ordering::{MovePicker, MAX_PLY};
 use crate::syzygy::{RootProbeKind, Syzygy, TablebaseStats, TbPosition, TbPromotion, TbRootMove, Wdl};
 use crate::transposition_table::{RepetitionTable, Transposition, TranspositionTable};
 use crate::transposition_table::NodeType::{ALPHA, BETA, EXACT, NOISY_ONLY};
 
-const KILLER_MOVES_CAPACITY: usize = 1024;
-const DEPTH_LIMIT: usize = 1024;
+const DEPTH_LIMIT: usize = MAX_PLY; // the move picker keeps its per-ply state up to MAX_PLY
 const ASPIRATION_MARGIN: i32 = 50;
 const ASPIRATION_LIMIT: usize = 2;
 const ASPIRATION_START_DEPTH: u32 = 3;
@@ -114,11 +112,10 @@ pub struct Engine<T: Evaluator = MainEvaluator> {
     evaluator: T,
     transposition_table: TranspositionTable,
     repetition_table: RepetitionTable,
-    killer_moves: [[Option<Move>; 2]; KILLER_MOVES_CAPACITY],
+    move_picker: MovePicker,
     depth: u32,
     max_depth: u32,
     current_ply: u32,
-    moves_buffer: [Vec<Move>; DEPTH_LIMIT],
     best_moves: [[Option<Move>; 3]; DEPTH_LIMIT],
     best_moves_evaluation: [[i32; 3]; DEPTH_LIMIT],
     guard_counter: u32,
@@ -131,78 +128,39 @@ pub struct Engine<T: Evaluator = MainEvaluator> {
 impl Engine<MainEvaluator> {
     /// Constructs a new Engine<MainEvaluator> with standard initial capacity of a transposition table.
     pub fn new() -> Self {
-        Engine {
-            evaluator: MainEvaluator {},
-            transposition_table: TranspositionTable::new(),
-            repetition_table: RepetitionTable::new(),
-            killer_moves: [[None; 2]; KILLER_MOVES_CAPACITY],
-            depth: 0,
-            max_depth: 0,
-            current_ply: 0,
-            moves_buffer: core::array::from_fn(|_i| Vec::with_capacity(MAX_MOVES_IN_POSITION)),
-            best_moves: [[None; 3]; DEPTH_LIMIT],
-            best_moves_evaluation: [[NEGATIVE_INFINITY; 3]; DEPTH_LIMIT],
-            guard_counter: 0,
-            last_root_best: None,
-            last_root_score: None,
-            syzygy: None,
-            tb_stats: TablebaseStats::default()
-        }
+        Self::with_evaluator(MainEvaluator {})
     }
 
+    /// Constructs a new Engine<MainEvaluator> with a transposition table of the given capacity (in entries).
     pub fn with_capacity(capacity: usize) -> Self {
-        Engine {
-            evaluator: MainEvaluator {},
-            transposition_table: TranspositionTable::with_capacity(capacity),
-            repetition_table: RepetitionTable::new(),
-            killer_moves: [[None; 2]; KILLER_MOVES_CAPACITY],
-            depth: 0,
-            max_depth: 0,
-            current_ply: 0,
-            moves_buffer: core::array::from_fn(|_i| Vec::with_capacity(MAX_MOVES_IN_POSITION)),
-            best_moves: [[None; 3]; DEPTH_LIMIT],
-            best_moves_evaluation: [[NEGATIVE_INFINITY; 3]; DEPTH_LIMIT],
-            guard_counter: 0,
-            last_root_best: None,
-            last_root_score: None,
-            syzygy: None,
-            tb_stats: TablebaseStats::default()
-        }
+        Self::with_evaluator_and_capacity(MainEvaluator {}, capacity)
     }
 }
 
 impl<T: Evaluator> Engine<T> {
-    /// Constructs a new Engine<T> with a given Evaluator implementing object.
+    /// Constructs a new Engine<T> with a given Evaluator implementing object
+    /// and standard initial capacity of a transposition table.
     pub fn with_evaluator(evaluator: T) -> Self {
-        Engine {
-            evaluator,
-            transposition_table: TranspositionTable::new(),
-            repetition_table: RepetitionTable::new(),
-            killer_moves: [[None; 2]; KILLER_MOVES_CAPACITY],
-            depth: 0,
-            max_depth: 0,
-            current_ply: 0,
-            moves_buffer: core::array::from_fn(|_i| Vec::with_capacity(MAX_MOVES_IN_POSITION)),
-            best_moves: [[None; 3]; DEPTH_LIMIT],
-            best_moves_evaluation: [[NEGATIVE_INFINITY; 3]; DEPTH_LIMIT],
-            guard_counter: 0,
-            last_root_best: None,
-            last_root_score: None,
-            syzygy: None,
-            tb_stats: TablebaseStats::default()
-        }
+        Self::with_evaluator_and_table(evaluator, TranspositionTable::new())
     }
 
+    /// Constructs a new Engine<T> with a given Evaluator implementing object
+    /// and a transposition table of the given capacity (in entries).
     pub fn with_evaluator_and_capacity(evaluator: T, capacity: usize) -> Self {
+        Self::with_evaluator_and_table(evaluator, TranspositionTable::with_capacity(capacity))
+    }
+
+    /// Constructs a new Engine<T>, given its evaluator and transposition table.
+    /// All the other constructors delegate to this one, so a new field only needs to be initialized here.
+    fn with_evaluator_and_table(evaluator: T, transposition_table: TranspositionTable) -> Self {
         Engine {
             evaluator,
-            transposition_table: TranspositionTable::with_capacity(capacity),
+            transposition_table,
             repetition_table: RepetitionTable::new(),
-            killer_moves: [[None; 2]; KILLER_MOVES_CAPACITY],
+            move_picker: MovePicker::new(),
             depth: 0,
             max_depth: 0,
             current_ply: 0,
-            moves_buffer: core::array::from_fn(|_i| Vec::with_capacity(MAX_MOVES_IN_POSITION)),
             best_moves: [[None; 3]; DEPTH_LIMIT],
             best_moves_evaluation: [[NEGATIVE_INFINITY; 3]; DEPTH_LIMIT],
             guard_counter: 0,
@@ -215,15 +173,14 @@ impl<T: Evaluator> Engine<T> {
 
     /// Prepares the engine for a completely new game.
     /// Options (such as the endgame tablebase) are maintained,
-    /// while the buffers and game state tables (transpositions, repetitions) are cleared.
+    /// while the buffers and game state tables (transpositions, repetitions, killer moves) are cleared.
     pub fn new_game(&mut self) {
         self.transposition_table = TranspositionTable::with_capacity(self.transposition_table.get_capacity());
         self.repetition_table = RepetitionTable::new();
-        self.killer_moves = [[None; 2]; KILLER_MOVES_CAPACITY];
+        self.move_picker.clear();
         self.depth = 0;
         self.max_depth = 0;
         self.current_ply = 0;
-        self.moves_buffer = core::array::from_fn(|_i| Vec::with_capacity(MAX_MOVES_IN_POSITION));
         self.best_moves = [[None; 3]; DEPTH_LIMIT];
         self.best_moves_evaluation = [[NEGATIVE_INFINITY; 3]; DEPTH_LIMIT];
         self.guard_counter = 0;
@@ -591,6 +548,8 @@ impl<T: Evaluator> Engine<T> {
         let original_alpha=  alpha;
 
         let transposition_entry = self.transposition_table.get_from_zobrist(zobrist, half_moves);
+        // Copied (not borrowed), so that the transposition table can be modified later on
+        let hash_moves = transposition_entry.map_or([None; 3], |transposition| transposition.best_moves);
         let mut skip_null = false;
 
         // Check if we have a proper entry in the transposition table
@@ -720,22 +679,20 @@ impl<T: Evaluator> Engine<T> {
         }
 
         move_list.generate_moves();
-        self.order_moves(move_list);
-
-        // Efficient copying of move list
-        self.moves_buffer[buffer_index].clear();
-        self.moves_buffer[buffer_index].extend_from_slice(&move_list.get_moves());
-        if buffer_index == 0 {
-            if let Some(allowed) = root_moves {
-                self.moves_buffer[buffer_index].retain(|piece_move| allowed.contains(piece_move));
-            }
-        }
+        // root_moves (UCI searchmoves) is only supplied at the root, i.e. for buffer_index == 0
+        self.move_picker.init_node(
+            buffer_index,
+            move_list.get_moves(),
+            hash_moves,
+            move_list.get_last_capture(),
+            root_moves,
+        );
 
         let mut cutoff_move = Move::empty();
 
-        for i in 0..self.moves_buffer[buffer_index].len()
-        {
-            let piece_move = { let current_buffer = &self.moves_buffer[buffer_index];  current_buffer[i]};
+        // i - number of the move in the ordering (counting the illegal moves as well)
+        for i in 0usize.. {
+            let Some(piece_move) = self.move_picker.next_move(buffer_index, move_list.get_board()) else { break };
 
             move_list.make_move(&piece_move);
             let legal = !move_list.is_opponent_in_check();
@@ -808,31 +765,13 @@ impl<T: Evaluator> Engine<T> {
 
         // update the transposition table
         let node_type = if self.best_moves_evaluation[buffer_index][0] <= original_alpha { ALPHA }
-            else if self.best_moves_evaluation[buffer_index][0] >= beta { self.store_killer_move(&cutoff_move, buffer_index); BETA } else { EXACT };
+            else if self.best_moves_evaluation[buffer_index][0] >= beta { self.move_picker.store_killer(buffer_index, cutoff_move); BETA } else { EXACT };
         self.transposition_table.put_transposition_with_validation(
             &Transposition::from_zobrist(zobrist, half_moves, depth, self.best_moves_evaluation[buffer_index][0], &self.best_moves[buffer_index], node_type));
 
         self.repetition_table.unvisit_position(zobrist);
 
         Some(self.best_moves_evaluation[buffer_index][0])
-    }
-
-    /// Stores a killer move in the killer moves array
-    /// (refer to ordering.rs on what killer moves are).
-    /// If there are no killer moves stored at the given depth - store at index 0.
-    /// If there is a killer move at index 0 - move the old killer move to index 1
-    /// and store the new move at index 0.
-    /// Parameters:
-    ///     - killer_move - a killer move that we want to store
-    ///     - ply - depth at which the move occurred
-    fn store_killer_move(&mut self, killer_move: &Move, ply: usize) {
-        if self.killer_moves[ply][0].is_none() {
-            self.killer_moves[ply][0] = Option::from(*killer_move);
-        }
-        else if self.killer_moves[ply][0].unwrap() != *killer_move {
-            self.killer_moves[ply][1] = self.killer_moves[ply][0];
-            self.killer_moves[ply][0] = Option::from(*killer_move);
-        }
     }
 
     /// Delta pruning checks if it is worth at all to examine this particular node
@@ -901,6 +840,8 @@ impl<T: Evaluator> Engine<T> {
         let original_alpha = alpha;
 
         let transposition_entry = self.transposition_table.get_from_zobrist(zobrist, half_moves);
+        // Copied (not borrowed), so that the transposition table can be modified later on
+        let hash_moves = transposition_entry.map_or([None; 3], |transposition| transposition.best_moves);
         // Check if we have a proper entry in the transposition table
         if let Some(transposition) = transposition_entry {
             let tt_value = Self::normalize_score(transposition.value, self.get_current_search_ply(move_list.get_board()));
@@ -927,8 +868,6 @@ impl<T: Evaluator> Engine<T> {
             };
         }
 
-        self.order_moves(move_list);
-
         // Index for the best moves buffer.
         // We subtract the difference between the board's ply and the original ply.
         let buffer_index = self.get_current_search_ply(move_list.get_board()) as usize;
@@ -940,18 +879,19 @@ impl<T: Evaluator> Engine<T> {
         self.best_moves[buffer_index] = [None; 3];
         self.best_moves_evaluation[buffer_index] = [NEGATIVE_INFINITY; 3];
 
-        // Efficient copying of the move list
-        self.moves_buffer[buffer_index].clear();
-        self.moves_buffer[buffer_index].extend_from_slice(&move_list.get_moves());
+        self.move_picker.init_node(
+            buffer_index,
+            move_list.get_moves(),
+            hash_moves,
+            move_list.get_last_capture(),
+            None,
+        );
 
         // Precompute game phase for the sake of delta pruning
         let board = move_list.get_board();
         let game_phase = compute_game_phase_factor(&board.piece_counter);
 
-        for i in 0..self.moves_buffer[buffer_index].len()
-        {
-            let piece_move = { let current_buffer = &self.moves_buffer[buffer_index];  current_buffer[i]};
-
+        while let Some(piece_move) = self.move_picker.next_move(buffer_index, move_list.get_board()) {
             if !in_check && Self::delta_pruning(&piece_move, move_list.get_board(),
                                    alpha.saturating_sub(stand_pat.unwrap()), game_phase) {
                 continue;
@@ -1195,7 +1135,7 @@ mod tests {
     use std::thread::sleep;
     use std::time::Instant;
     use crate::board::START_POSITION;
-    use crate::piece::Piece::{KING, KNIGHT, PAWN, QUEEN, ROOK};
+    use crate::piece::Piece::{KING, KNIGHT, PAWN, QUEEN};
     use super::*;
     use crate::evaluation::MockMaterialEvaluator;
     use crate::transposition_table::NodeType;
@@ -1624,34 +1564,6 @@ mod tests {
     // }
 
     #[test]
-    fn test_store_killer_moves() {
-        let mut engine = Engine::with_capacity(256);
-
-        assert_eq!(None, engine.killer_moves[3][0]);
-        assert_eq!(None, engine.killer_moves[3][1]);
-
-        let first_move = Move::new(0, 1, 0, ROOK);
-        let second_move = Move::new(8, 16, 0, PAWN);
-
-        engine.store_killer_move(&first_move, 3);
-
-        assert_eq!(first_move, engine.killer_moves[3][0].unwrap());
-        assert_eq!(None, engine.killer_moves[3][1]);
-
-        engine.store_killer_move(&second_move, 3);
-
-        assert_eq!(second_move, engine.killer_moves[3][0].unwrap());
-        assert_eq!(first_move, engine.killer_moves[3][1].unwrap());
-
-        engine.store_killer_move(&first_move, 2);
-
-        assert_eq!(second_move, engine.killer_moves[3][0].unwrap());
-        assert_eq!(first_move, engine.killer_moves[3][1].unwrap());
-        assert_eq!(first_move, engine.killer_moves[2][0].unwrap());
-        assert_eq!(None, engine.killer_moves[2][1]);
-    }
-
-    #[test]
     fn check_killer_moves_after_search() {
         let mut board = Board::new();
         let fen = "4k3/4p3/8/8/5Q2/8/8/4K3 w - - 0 1";
@@ -1664,8 +1576,9 @@ mod tests {
         engine.depth = 3;
         engine.search_alpha_beta_pruning(&mut move_list, 3, NEGATIVE_INFINITY, POSITIVE_INFINITY, &search_control, None);
         // There are obvious killer moves when we try to move our queen so that it can be captured by a pawn
-        assert!(!engine.killer_moves[1][0].is_none());
-        assert!(!engine.killer_moves[1][1].is_none());
+        let killer_moves = engine.move_picker.get_killer_moves(1);
+        assert!(!killer_moves[0].is_none());
+        assert!(!killer_moves[1].is_none());
     }
 
     #[test]

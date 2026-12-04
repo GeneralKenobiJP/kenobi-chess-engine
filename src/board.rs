@@ -38,6 +38,7 @@ pub const WHITE_KINGSIDE_CASTLING_FLAG: u8 = 0x08;
 pub const WHITE_QUEENSIDE_CASTLING_FLAG: u8 = 0x04;
 pub const BLACK_KINGSIDE_CASTLING_FLAG: u8 = 0x02;
 pub const BLACK_QUEENSIDE_CASTLING_FLAG: u8 = 0x01;
+pub const NULL_SQUARE: u8 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Board {
